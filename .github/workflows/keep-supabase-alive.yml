@@ -134,6 +134,25 @@ jobs:
           fi
           echo "資料庫有回應，保活成功"
 
+      - name: 管理金鑰自檢（查專案狀態；金鑰失效時通知）
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -z "${SB_TOKEN:-}" ]; then echo "未設定 SUPABASE_ACCESS_TOKEN，略過自檢"; exit 0; fi
+          out=$(curl -s --max-time 30 -w "\n%{http_code}" -H "Authorization: Bearer ${SB_TOKEN}" \
+            "https://api.supabase.com/v1/projects/${REF}")
+          code=$(echo "$out" | tail -n1)
+          status=$(echo "$out" | head -n1 | sed -n 's/.*"status":"\([A-Z_]*\)".*/\1/p')
+          echo "管理 API http_code=${code} 專案狀態=${status:-查不到}"
+          if [ "$code" != "200" ]; then
+            if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ]; then
+              curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+                --data-urlencode "chat_id=${TG_CHAT}" \
+                --data-urlencode "text=[機票比價站] Supabase 管理金鑰查詢失敗（回 ${code}），金鑰可能過期或被撤銷，自動喚醒會失效。請重新產生金鑰並更新 GitHub Secret SUPABASE_ACCESS_TOKEN。" > /dev/null || true
+            fi
+            echo "::warning::管理金鑰自檢失敗"
+          fi
+
       - name: 防止排程被 GitHub 自動停用（呼叫啟用工作流程 API）
         if: always()
         continue-on-error: true
