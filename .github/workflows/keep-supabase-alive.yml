@@ -6,73 +6,139 @@ name: Keep Supabase Alive
 # 2026-11-18：改成透過資料表 API 讀 public.keepalive（只有一列、只開放讀取），
 # 這是走 PostgREST 的真 SQL 查詢；頻率由每 3 天改為每天。
 # 2026-12-03：每天讀表都回 200，Supabase 仍在 11-24、12-01 寄「即將暫停」警告，
-# 改成每天先「寫入一筆」：呼叫 POST /rest/v1/rpc/keepalive_touch，
+# 改成先「寫入一筆」：呼叫 POST /rest/v1/rpc/keepalive_touch，
 # 這支資料庫函式只做 update public.keepalive set touched_at = now() where id = 1，
 # 並回傳新時間。anon 只能執行這支函式，不能直接新增／修改／刪除資料表。
-# 寫入成功後再照舊讀表一次。
-# 還原（回到 2026-11-18 版）：
+# 2026-12-10：三層防護。
+#   第一層：頻率改每 6 小時（官方說「一天幾次請求通常就夠」，一天一次可能不夠）。
+#   第二層：寫入失敗時，若有設 SUPABASE_ACCESS_TOKEN，自動呼叫 Supabase 管理 API 喚醒
+#           專案、等到恢復後重試，並用 Telegram 通知；沒設金鑰就只通知、不喚醒。
+#   第三層：每次執行順手呼叫 GitHub「啟用工作流程」API，避免 repo 60 天沒更新被
+#           GitHub 自動停用排程（做法同 liskin/gh-workflow-keepalive；是否真能重置計時，
+#           要等 2027-01-16 前後才能驗證，驗證前不要當作已保證）。
+# 還原（回到 2026-12-03 版，每天一次、無自動喚醒）：
+#   git checkout 5ee1d35 -- .github/workflows/keep-supabase-alive.yml，或 git revert 本次 commit；資料庫端不需要動。
+# 還原到 2026-11-18 版：
 #   1. 在 Supabase SQL 執行：
 #      drop function if exists public.keepalive_touch();
 #      alter table public.keepalive drop column if exists touched_at;
-#   2. 本檔還原到 2026-11-18 版（git checkout 9b3ebc2 -- .github/workflows/keep-supabase-alive.yml）
+#   2. git checkout 9b3ebc2 -- .github/workflows/keep-supabase-alive.yml
 # 全部還原：再執行 drop table public.keepalive;
 on:
   schedule:
-    - cron: "0 3 * * *" # 每天 UTC 03:00（胡志明 10:00）
+    - cron: "17 */6 * * *" # 每 6 小時（UTC 00:17、06:17、12:17、18:17），避開整點壅塞
   workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: write # 第三層：啟用工作流程 API 需要
+
+concurrency:
+  group: keep-supabase-alive
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      REF: yxbubgxrfudfpaomwccd
+      ANON: ${{ secrets.SUPABASE_ANON_KEY }}
+      SB_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
-      - name: 寫入一筆（呼叫 keepalive_touch 更新 touched_at）
-        id: touch
-        env:
-          ANON: ${{ secrets.SUPABASE_ANON_KEY }}
+      - name: 保活（寫入＋讀表，失敗時自動喚醒）
         run: |
-          body=$(curl -s --max-time 30 -w "\n%{http_code}" -X POST \
-            -H "apikey: ${ANON}" -H "Authorization: Bearer ${ANON}" \
-            -H "Content-Type: application/json" -d '{}' \
-            "https://yxbubgxrfudfpaomwccd.supabase.co/rest/v1/rpc/keepalive_touch") || true
-          code=$(echo "$body" | tail -n1)
-          echo "http_code=$code"
-          echo "$body" | head -n1
-          # 回傳值是時間戳字串，例如 "2026-12-03T03:00:01.234567+00:00"
-          if [ "$code" = "200" ] && echo "$body" | head -n1 | grep -Eq '^"[0-9]{4}-[0-9]{2}-[0-9]{2}T'; then
-            echo "寫入成功，保活時間已更新"
-          else
-            echo "::error::Supabase 寫入保活失敗（回 ${code:-連線失敗}），專案可能已被暫停或函式不見了。請到 Supabase 後台確認，並確認 shop.goboss.tw 登入功能。"
-            exit 1
+          tg() {
+            if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT:-}" ]; then echo "未設定 Telegram 金鑰，略過通知：$1"; return 0; fi
+            curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" > /dev/null || true
+          }
+
+          touch_db() {
+            local body code
+            body=$(curl -s --max-time 30 -w "\n%{http_code}" -X POST \
+              -H "apikey: ${ANON}" -H "Authorization: Bearer ${ANON}" \
+              -H "Content-Type: application/json" -d '{}' \
+              "https://${REF}.supabase.co/rest/v1/rpc/keepalive_touch") || true
+            code=$(echo "$body" | tail -n1)
+            echo "寫入 http_code=${code:-連線失敗}"
+            [ "$code" = "200" ] && echo "$body" | head -n1 | grep -Eq '^"[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+          }
+
+          read_db() {
+            local body code
+            body=$(curl -s --max-time 30 -w "\n%{http_code}" \
+              -H "apikey: ${ANON}" -H "Authorization: Bearer ${ANON}" \
+              "https://${REF}.supabase.co/rest/v1/keepalive?select=id&limit=1") || true
+            code=$(echo "$body" | tail -n1)
+            echo "讀表 http_code=${code:-連線失敗}"
+            [ "$code" = "200" ] && echo "$body" | grep -q '"id"'
+          }
+
+          # 第一次嘗試（失敗再試兩次，排除偶發網路問題）
+          ok=0
+          for i in 1 2 3; do
+            if touch_db; then ok=1; break; fi
+            sleep 20
+          done
+
+          if [ "$ok" = "0" ]; then
+            echo "::warning::寫入保活失敗，專案可能已被暫停"
+            if [ -z "${SB_TOKEN:-}" ]; then
+              tg "[機票比價站] Supabase 保活失敗，專案可能被暫停；未設定自動喚醒金鑰，請到 Supabase 後台按 Restore project。"
+              echo "::error::未設定 SUPABASE_ACCESS_TOKEN，無法自動喚醒"
+              exit 1
+            fi
+            status=$(curl -s --max-time 30 -H "Authorization: Bearer ${SB_TOKEN}" \
+              "https://api.supabase.com/v1/projects/${REF}" | sed -n 's/.*"status":"\([A-Z_]*\)".*/\1/p')
+            echo "管理 API 回報專案狀態：${status:-查不到}"
+            if [ -z "$status" ]; then
+              tg "[機票比價站] Supabase 保活失敗，且無法用管理金鑰查到專案狀態（金鑰可能過期）。請到 Supabase 後台確認。"
+              echo "::error::無法查到專案狀態"
+              exit 1
+            fi
+            if [ "$status" = "INACTIVE" ]; then
+              rcode=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 -X POST \
+                -H "Authorization: Bearer ${SB_TOKEN}" -H "Content-Type: application/json" -d '{}' \
+                "https://api.supabase.com/v1/projects/${REF}/restore")
+              echo "喚醒請求 http_code=${rcode}"
+              tg "[機票比價站] Supabase 專案被暫停，已自動送出喚醒請求（回 ${rcode}），等待恢復。"
+            fi
+            # 最多等 15 分鐘讓專案恢復
+            for i in $(seq 1 30); do
+              sleep 30
+              status=$(curl -s --max-time 30 -H "Authorization: Bearer ${SB_TOKEN}" \
+                "https://api.supabase.com/v1/projects/${REF}" | sed -n 's/.*"status":"\([A-Z_]*\)".*/\1/p')
+              echo "等待恢復 $i/30：${status:-查不到}"
+              [ "$status" = "ACTIVE_HEALTHY" ] && break
+            done
+            sleep 90 # 官方經驗：ACTIVE_HEALTHY 後資料庫還要一兩分鐘才連得上
+            for i in 1 2 3; do
+              if touch_db; then ok=1; break; fi
+              sleep 30
+            done
+            if [ "$ok" = "0" ]; then
+              tg "[機票比價站] Supabase 自動喚醒後仍連不上（狀態 ${status:-未知}），請到 Supabase 後台手動處理，並確認 shop.goboss.tw 登入。"
+              echo "::error::自動喚醒後仍失敗"
+              exit 1
+            fi
+            tg "[機票比價站] Supabase 已自動喚醒並恢復，保活寫入成功。請順手確認 shop.goboss.tw 能登入。"
           fi
 
-      - name: 讀一次 keepalive 資料表（真的資料庫查詢）
-        id: probe
-        env:
-          ANON: ${{ secrets.SUPABASE_ANON_KEY }}
-        run: |
-          body=$(curl -s --max-time 30 -w "\n%{http_code}" \
-            -H "apikey: ${ANON}" -H "Authorization: Bearer ${ANON}" \
-            "https://yxbubgxrfudfpaomwccd.supabase.co/rest/v1/keepalive?select=id&limit=1") || true
-          code=$(echo "$body" | tail -n1)
-          echo "http_code=$code"
-          echo "$body" | head -n1
-          if [ "$code" = "200" ] && echo "$body" | grep -q '"id"'; then
-            echo "資料庫有回應，保活成功"
-          else
-            echo "::error::Supabase 資料庫探測異常（回 ${code:-連線失敗}），專案可能已被暫停。請到 Supabase 後台按 Restore project，並確認 shop.goboss.tw 登入功能。"
+          if ! read_db; then
+            tg "[機票比價站] Supabase 寫入成功但讀表異常，請到 Supabase 後台確認。"
+            echo "::error::讀表異常"
             exit 1
           fi
+          echo "資料庫有回應，保活成功"
 
-      # 有設 Telegram 金鑰才發，沒設就略過（不影響紅燈與失敗信）
-      - name: 異常時發 Telegram
-        if: failure()
+      - name: 防止排程被 GitHub 自動停用（呼叫啟用工作流程 API）
+        if: always()
+        continue-on-error: true
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
-            echo "未設定 Telegram 金鑰，略過通知"; exit 0
-          fi
-          curl -sS -f -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-            --data-urlencode "text=[機票比價站] Supabase 保活失敗（寫入或讀表），專案可能被暫停。請到 Supabase 後台確認或 Restore project。" > /dev/null
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-supabase-alive.yml/enable" \
+            && echo "已呼叫啟用工作流程 API" || echo "::warning::啟用工作流程 API 呼叫失敗（不影響保活）"
