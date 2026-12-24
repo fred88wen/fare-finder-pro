@@ -8,7 +8,12 @@
 
 ## 待辦
 
-- [ ] **2026-11-28 複查 Supabase 沒再被暫停**（2026-11-18 建立）
+- [ ] **2027-01-14 前後確認保活排程沒被 GitHub 停用**（2026-12-25 建立；bigwen 提醒 r_7a7319）
+  - **背景**：GitHub 對 60 天沒有 commit 的 repo 會自動停掉排程。workflow 每次跑都會呼叫「啟用排程」API 防停，但這招能不能重置計時還沒驗證過。
+  - **確認**：`gh run list -R fred88wen/fare-finder-pro -L 5` 最近一筆在 1 天內、`gh workflow list -R fred88wen/fare-finder-pro` 顯示 active。若被停，手動 `gh workflow enable` 並改用其他防停法。
+
+- [x] **2026-11-28 複查 Supabase 沒再被暫停**（2026-11-18 建立；2026-12-25 完成）
+  - **結果（2026-12-25 實測）**：Supabase 狀態 ACTIVE_HEALTHY；保活排程 11/17 起全部成功（約 55 筆、0 失敗），11/18 Restore 後沒再被暫停。「即將暫停」警告信只到 12/09（11/24、12/01、12/09 每週一封，都在只讀表的階段）；12/10 改成每 6 小時寫入後，12/16、12/23 兩個週期都沒再收到。**結論：不需要升 Pro。**
   - **背景**：Supabase 11/8–11/10 間第二次被暫停（假帳號登入保活無效）。11/18 已 Restore，新增 `public.keepalive` 表（只開讀取），排程改每天讀它一次；兩個 repo 補上 Telegram 金鑰，失敗會直接通知。
   - **複查**：Supabase 狀態須為 ACTIVE_HEALTHY、`gh run list -R fred88wen/fare-finder-pro` 近 10 天全綠。若仍被暫停，改評估付費方案或換保活方式。
   - **還原**：`drop table public.keepalive;` ＋ 還原 commit 9b3ebc2。
