@@ -15,11 +15,13 @@ sys.path.insert(0, os.path.join(BASE, "shared"))
 sys.path.insert(0, os.path.join(BASE, "parser"))
 
 from index import (  # noqa: E402
+    check_tw_domain_expiry,
     domain_expiry_should_alert,
     domain_from_target,
     is_safe_host,
     normalize_url,
     parse_rdap_expiry,
+    parse_twnic_expiry,
     resolve_host_ips,
 )
 
@@ -91,6 +93,26 @@ def test_parse_rdap_expiry():
     check("already-expired domain gives negative days_left", days_left == -31, str(days_left))
 
 
+# --- TWNIC WHOIS (.tw) ----------------------------------------------------------------
+def test_parse_twnic_expiry():
+    now = datetime.datetime(2026, 9, 1, tzinfo=datetime.timezone.utc)
+    reply = "Domain Name: example.tw\n   Record expires on 2026-10-01 08:00:00 (UTC+8)\n"
+    days_left, expires_on, error = parse_twnic_expiry(reply, now)
+    assert (days_left, expires_on, error) == (30, "2026-10-01", None)
+
+    days_left, _, error = parse_twnic_expiry("No Found\n", now)
+    assert days_left is None and "not found" in error
+
+    days_left, _, error = parse_twnic_expiry("something else entirely", now)
+    assert days_left is None and "no expiration date" in error
+
+
+def test_check_tw_domain_rejects_bad_input():
+    # Rejected before any socket is opened.
+    for bad in ("a.tw\r\nb.tw", "a b.tw", ".tw"):
+        assert check_tw_domain_expiry(bad) == (None, None, "invalid domain"), repr(bad)
+
+
 # --- domain_expiry_should_alert -------------------------------------------------------
 def test_domain_expiry_should_alert():
     check("no threshold set -> never alert", domain_expiry_should_alert(5, None) is False)
@@ -108,5 +130,7 @@ if __name__ == "__main__":
     test_domain_from_target()
     test_parse_rdap_expiry()
     test_domain_expiry_should_alert()
+    test_parse_twnic_expiry()
+    test_check_tw_domain_rejects_bad_input()
     print("\n%d checks failed" % len(FAILS))
     sys.exit(1 if FAILS else 0)

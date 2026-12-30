@@ -13,6 +13,10 @@ from subscription_gate import gate
 UA = "Mozilla/5.0 (compatible; site-watch/1.0)"
 QUEUE_NAME = os.environ.get("FARE_QUEUE", "flight-fare-queue")
 RDAP_BASE = "https://rdap.org/domain/%s"
+# .tw has no working RDAP server (ccrdap.twnic.tw answers 426), so it goes over WHOIS.
+TWNIC_WHOIS = ("whois.twnic.net.tw", 43)
+_TW_DOMAIN = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.tw")
+_TW_EXPIRY = re.compile(r"Record expires on (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \(UTC\+8\)")
 CHECK_TYPES = ("uptime", "domain_expiry")
 
 _BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
@@ -138,11 +142,48 @@ def domain_expiry_should_alert(days_left, threshold):
     return days_left <= int(threshold)
 
 
+def parse_twnic_expiry(text, now=None):
+    """Pure: same return shape as parse_rdap_expiry, from a TWNIC WHOIS reply."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    match = _TW_EXPIRY.search(text)
+    if not match:
+        if text.strip() == "No Found":
+            return None, None, "domain not found in TWNIC WHOIS"
+        return None, None, "no expiration date in TWNIC WHOIS response"
+    try:
+        expires_dt = datetime.datetime.fromisoformat(match.group(1) + "+08:00")
+    except ValueError:
+        return None, None, "unparsable expiration date: %s" % match.group(1)
+    return (expires_dt - now).days, match.group(1)[:10], None
+
+
+def check_tw_domain_expiry(domain):
+    if domain.startswith("www."):
+        domain = domain[4:]
+    # The value is written straight onto the socket: reject CR/LF and anything else odd.
+    if not _TW_DOMAIN.fullmatch(domain):
+        return None, None, "invalid domain"
+    try:
+        with socket.create_connection(TWNIC_WHOIS, timeout=10) as s:
+            s.sendall(domain.encode("ascii") + b"\r\n")
+            data = b""
+            while len(data) < 65536:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError as ex:
+        return None, None, "TWNIC WHOIS query failed: %s" % ex
+    return parse_twnic_expiry(data.decode("utf-8", "replace"))
+
+
 def check_domain_expiry(target):
     """-> (days_left: int|None, expires_on: str|None, error: str|None)."""
     domain = domain_from_target(target)
     if not domain:
         return None, None, "invalid domain"
+    if domain.endswith(".tw"):
+        return check_tw_domain_expiry(domain)
     req = urllib.request.Request(
         RDAP_BASE % urllib.parse.quote(domain),
         headers={"User-Agent": UA, "Accept": "application/rdap+json"},
